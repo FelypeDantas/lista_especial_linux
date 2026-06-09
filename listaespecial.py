@@ -1,153 +1,295 @@
+from __future__ import annotations
+
 import os
 import stat
-import curses
 from pathlib import Path
+from dataclasses import dataclass
 from collections import Counter
+from typing import List
+
+try:
+    import curses
+except ImportError:
+    raise SystemExit(
+        "Curses não encontrado. "
+        "No Windows execute: pip install windows-curses"
+    )
 
 
-def obter_tipo(modo):
+# ==========================================================
+# MODELO
+# ==========================================================
 
-    if stat.S_ISBLK(modo):
-        return "BLOCK"
-    if stat.S_ISCHR(modo):
-        return "CHAR"
-    if stat.S_ISFIFO(modo):
-        return "FIFO"
-    if stat.S_ISSOCK(modo):
-        return "SOCKET"
-    if stat.S_ISLNK(modo):
-        return "LINK"
-    if stat.S_ISDIR(modo):
+@dataclass(slots=True)
+class FileEntry:
+    name: str
+    path: Path
+    file_type: str
+    size: int
+    permissions: str
+
+
+# ==========================================================
+# SCANNER
+# ==========================================================
+
+def get_file_type(mode: int) -> str:
+    """Retorna um tipo amigável compatível com Windows/Linux."""
+
+    if stat.S_ISDIR(mode):
         return "DIR"
-    if stat.S_ISREG(modo):
+
+    if stat.S_ISLNK(mode):
+        return "LINK"
+
+    if stat.S_ISREG(mode):
         return "FILE"
 
-    return "UNKNOWN"
+    if os.name != "nt":
+        if stat.S_ISBLK(mode):
+            return "BLOCK"
+
+        if stat.S_ISCHR(mode):
+            return "CHAR"
+
+        if stat.S_ISFIFO(mode):
+            return "FIFO"
+
+        if stat.S_ISSOCK(mode):
+            return "SOCKET"
+
+    return "OTHER"
 
 
-def escanear(path):
+def scan_directory(path: Path) -> List[FileEntry]:
 
-    resultados = []
+    results: List[FileEntry] = []
 
-    for item in path.iterdir():
+    try:
+        items = sorted(
+            path.iterdir(),
+            key=lambda p: (
+                not p.is_dir(),
+                p.name.lower()
+            )
+        )
+    except PermissionError:
+        return []
+
+    # item para voltar ao diretório pai
+    if path.parent != path:
+        results.append(
+            FileEntry(
+                name="..",
+                path=path.parent,
+                file_type="DIR",
+                size=0,
+                permissions="d---------"
+            )
+        )
+
+    for item in items:
 
         try:
-
             info = item.lstat()
 
-            resultados.append({
-                "name": item.name,
-                "path": str(item),
-                "type": obter_tipo(info.st_mode),
-                "size": info.st_size,
-                "perm": stat.filemode(info.st_mode)
-            })
+            results.append(
+                FileEntry(
+                    name=item.name,
+                    path=item,
+                    file_type=get_file_type(info.st_mode),
+                    size=info.st_size,
+                    permissions=stat.filemode(info.st_mode)
+                )
+            )
 
-        except Exception:
-            pass
+        except (PermissionError, OSError):
+            continue
 
-    return resultados
+    return results
 
 
-def interface(stdscr, path):
+# ==========================================================
+# UI
+# ==========================================================
 
-    curses.curs_set(0)
+def choose_filter(stdscr):
 
-    dados = escanear(path)
+    types = [
+        "ALL",
+        "FILE",
+        "DIR",
+        "LINK",
+        "OTHER"
+    ]
 
-    pos = 0
-    filtro = None
+    idx = 0
 
     while True:
 
         stdscr.clear()
+        stdscr.addstr(0, 0, "Filtro (ENTER confirma | ESC cancela)")
 
-        altura, largura = stdscr.getmaxyx()
+        for i, t in enumerate(types):
 
-        stdscr.addstr(0, 0, f"Filesystem Scanner | Path: {path}")
-        stdscr.addstr(1, 0, "↑↓ navegar | ENTER abrir | f filtrar | q sair")
+            attr = curses.A_REVERSE if i == idx else 0
+            stdscr.addstr(i + 2, 0, t, attr)
 
-        lista = dados
+        key = stdscr.getch()
 
-        if filtro:
-            lista = [x for x in dados if x["type"] == filtro]
+        if key == curses.KEY_DOWN:
+            idx = min(idx + 1, len(types) - 1)
 
-        contador = Counter(x["type"] for x in lista)
+        elif key == curses.KEY_UP:
+            idx = max(idx - 1, 0)
 
-        for i, item in enumerate(lista[:altura-5]):
+        elif key in (10, 13):
+            return None if types[idx] == "ALL" else types[idx]
 
-            linha = f"{item['perm']} {item['type']:<6} {item['size']:>8} {item['name']}"
+        elif key == 27:
+            return None
 
-            if i == pos:
-                stdscr.addstr(i+3, 0, linha, curses.A_REVERSE)
-            else:
-                stdscr.addstr(i+3, 0, linha)
 
-        stats = " | ".join([f"{k}:{v}" for k,v in contador.items()])
-        stdscr.addstr(altura-1, 0, f"Stats -> {stats}")
+def run_ui(stdscr, start_path: Path):
 
-        tecla = stdscr.getch()
+    curses.curs_set(0)
+    stdscr.keypad(True)
 
-        if tecla == curses.KEY_DOWN:
-            pos = min(pos+1, len(lista)-1)
+    current_path = start_path
+    entries = scan_directory(current_path)
 
-        elif tecla == curses.KEY_UP:
-            pos = max(pos-1, 0)
+    position = 0
+    offset = 0
+    current_filter = None
 
-        elif tecla == ord("q"):
+    while True:
+
+        filtered = (
+            entries
+            if current_filter is None
+            else [
+                e for e in entries
+                if e.file_type == current_filter
+            ]
+        )
+
+        if filtered:
+            position = min(position, len(filtered) - 1)
+        else:
+            position = 0
+
+        height, width = stdscr.getmaxyx()
+
+        visible_rows = max(1, height - 5)
+
+        if position < offset:
+            offset = position
+
+        if position >= offset + visible_rows:
+            offset = position - visible_rows + 1
+
+        stdscr.clear()
+
+        title = f"Filesystem Scanner | {current_path}"
+        stdscr.addnstr(0, 0, title, width - 1)
+
+        stdscr.addstr(
+            1,
+            0,
+            "↑↓ navegar | ENTER abrir | f filtro | q sair"
+        )
+
+        visible = filtered[offset:offset + visible_rows]
+
+        for row, item in enumerate(visible):
+
+            line = (
+                f"{item.permissions} "
+                f"{item.file_type:<6} "
+                f"{item.size:>10} "
+                f"{item.name}"
+            )
+
+            attr = (
+                curses.A_REVERSE
+                if offset + row == position
+                else 0
+            )
+
+            stdscr.addnstr(
+                row + 3,
+                0,
+                line,
+                width - 1,
+                attr
+            )
+
+        stats = Counter(x.file_type for x in filtered)
+
+        footer = " | ".join(
+            f"{k}:{v}"
+            for k, v in sorted(stats.items())
+        )
+
+        stdscr.addnstr(
+            height - 1,
+            0,
+            footer,
+            width - 1
+        )
+
+        stdscr.refresh()
+
+        key = stdscr.getch()
+
+        if key == ord("q"):
             break
 
-        elif tecla == ord("f"):
+        elif key == curses.KEY_DOWN:
+            position = min(
+                position + 1,
+                max(0, len(filtered) - 1)
+            )
 
-            tipos = ["FILE","DIR","LINK","BLOCK","CHAR","FIFO","SOCKET"]
+        elif key == curses.KEY_UP:
+            position = max(position - 1, 0)
 
-            idx = 0
+        elif key == ord("f"):
+            current_filter = choose_filter(stdscr)
+            position = 0
+            offset = 0
 
-            while True:
+        elif key in (10, 13):
 
-                stdscr.clear()
-                stdscr.addstr(0,0,"Escolha filtro (ENTER confirma, ESC cancela)")
+            if not filtered:
+                continue
 
-                for i,t in enumerate(tipos):
+            selected = filtered[position]
 
-                    if i==idx:
-                        stdscr.addstr(i+2,0,t,curses.A_REVERSE)
-                    else:
-                        stdscr.addstr(i+2,0,t)
+            if selected.file_type == "DIR":
 
-                k = stdscr.getch()
+                current_path = selected.path
+                entries = scan_directory(current_path)
 
-                if k == curses.KEY_DOWN:
-                    idx = min(idx+1,len(tipos)-1)
+                position = 0
+                offset = 0
 
-                elif k == curses.KEY_UP:
-                    idx = max(idx-1,0)
 
-                elif k == 10:
-                    filtro = tipos[idx]
-                    pos = 0
-                    break
-
-                elif k == 27:
-                    break
-
-        elif tecla == 10:
-
-            selecionado = lista[pos]
-
-            if selecionado["type"] == "DIR":
-
-                path = Path(selecionado["path"])
-                dados = escanear(path)
-                pos = 0
-                filtro = None
-
+# ==========================================================
+# MAIN
+# ==========================================================
 
 def main():
 
-    caminho = Path("/dev" if os.name != "nt" else "C:\\")
+    start_path = (
+        Path.home()
+        if os.name == "nt"
+        else Path("/")
+    )
 
-    curses.wrapper(interface, caminho)
+    curses.wrapper(
+        lambda stdscr: run_ui(stdscr, start_path)
+    )
 
 
 if __name__ == "__main__":
